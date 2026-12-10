@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The runtime packages are installed here too, so that the script is checked
+# with the Perl and modules it runs on.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends < /tmp/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*
+
+# cloc is one Perl script, published as a release asset. It is checked against
+# the SHA-256 in package.yml, which is GitHub's digest of the asset.
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://github.com/AlDanial/cloc/releases/download/v${VERSION}/cloc-${VERSION}.pl /src/
+
+# The script must compile and print VERSION, and Parallel::ForkManager, which
+# --processes loads, must be recent enough. Regexp::Common and Algorithm::Diff
+# are embedded in the script, which writes them to a temporary directory when
+# it runs. The license label covers the code the script's header lists under
+# "Includes code from", so the build stops when that list changes. The notices
+# of cloc and the embedded modules are cut from the script.
+COPY licenses/ /tmp/licenses/
+ARG BASE_IMAGE
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps \
+    set -eu; \
+    printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    bin=/out/usr/local/bin/cloc; \
+    meta=/out/usr/local/share/randomcontainers/cloc; \
+    install -D -m 755 "/src/cloc-${VERSION}.pl" "$bin"; \
+    perl -c "$bin"; \
+    test "$("$bin" --version)" = "${VERSION}" \
+      || { echo "cloc --version does not print ${VERSION}" >&2; exit 1; }; \
+    perl -e 'use Parallel::ForkManager 0.7.6'; \
+    awk '/^# Includes code from:$/ { p = 1; next } p && !/^#   / { exit } p && /^#   - / { sub(/^#   - /, ""); print }' \
+      "$bin" > /tmp/included; \
+    included=$(awk '{ print $1 }' /tmp/included | tr '\n' ' '); \
+    test "$included" = 'SLOCCount Regexp::Common Win32::Autoglob Algorithm::Diff ' \
+      || { echo "the script now includes code from: $included" >&2; exit 1; }; \
+    mkdir -p "$meta/licenses"; \
+    awk '/^# Copyright / { p = 1 } p && /^# 1[}][}][}]$/ { exit } p { print }' "$bin" > "$meta/licenses/NOTICE.cloc"; \
+    grep -q 'either version 2 of the License, or' "$meta/licenses/NOTICE.cloc"; \
+    awk '/^=head1 LICENSE and COPYRIGHT$/ { p = 1 } p && /^EOCommon$/ { exit } p { print }' "$bin" \
+      > "$meta/licenses/NOTICE.Regexp-Common"; \
+    grep -q 'The MIT License' "$meta/licenses/NOTICE.Regexp-Common"; \
+    awk '/^# =head1 LICENSE$/ { p = 1 } p && /^# =head1 MAILING LIST$/ { exit } p { print }' "$bin" \
+      > "$meta/licenses/NOTICE.Algorithm-Diff"; \
+    grep -q 'under the same terms as Perl' "$meta/licenses/NOTICE.Algorithm-Diff"; \
+    cp /tmp/licenses/* "$meta/licenses/"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/AlDanial/cloc/releases/download/v${VERSION}/cloc-${VERSION}.pl" \
+      "https://github.com/randomcontainers/cloc/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "source-sha256: ${SOURCE_SHA256}"; \
+      echo "perl: $(perl -e 'print substr($^V, 1)')"; \
+      echo "parallel-forkmanager: $(perl -MParallel::ForkManager -e 'print $Parallel::ForkManager::VERSION')"; \
+      sed 's/^/includes: /' /tmp/included; \
+    } > "$meta/buildinfo"; \
+    cp /tmp/runtime-deps "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps \
+    set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /tmp/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "cloc"]
+CMD ["."]
