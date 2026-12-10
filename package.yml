@@ -1,0 +1,145 @@
+name: cloc
+title: cloc
+summary: Counts blank, comment and code lines in source files, directories, archives and git commits, and the lines that changed between two versions.
+homepage: https://github.com/AlDanial/cloc
+# cloc is under GPL-2.0-or-later and includes code from SLOCCount under the
+# same terms. It embeds Algorithm::Diff and a snippet of Win32::Autoglob,
+# which are under the terms of Perl, and Regexp::Common, which may be used
+# under the Artistic, Artistic 2.0, BSD or MIT license; the MIT license is
+# taken here.
+license: GPL-2.0-or-later AND (Artistic-1.0-Perl OR GPL-1.0-or-later) AND MIT
+source-release: true
+upstream:
+  source: github-release
+  repository: AlDanial/cloc
+  # Release tags look like v2.12. Releases have even minors with two digits,
+  # such as 2.08, which semver does not allow.
+  tag-pattern: '^v(\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: loose
+  version: "2.12"
+  artifact:
+    # Since 2.10 the script is the only release asset besides a Windows
+    # executable. New versions are pinned with GitHub's digest of the asset.
+    url: https://github.com/AlDanial/cloc/releases/download/v{version}/cloc-{version}.pl
+    sha256: 621592d34f835ef178115a1643f15ebc8e73ec1d47b5484c46376fc15b78f03e
+image:
+  # Without arguments the image counts the working directory, /work.
+  entrypoint: [cloc]
+  cmd: [.]
+test:
+  - |
+    cloc --version > version.txt
+    if [ "$(cat version.txt)" != "$VERSION" ]; then
+      echo "expected cloc $VERSION, got: $(cat version.txt)" >&2; exit 1
+    fi
+    if [ "$(command -v cloc)" != /usr/local/bin/cloc ]; then
+      echo "cloc on PATH is $(command -v cloc)" >&2; exit 1
+    fi
+  - |
+    mkdir count
+    printf '%s\n' '/* Add two numbers. */' 'int add(int a, int b)' '{' '' '    return a + b; // sum' '}' > count/add.c
+    printf '%s\n' '#!/bin/sh' '# Print a greeting.' '' 'echo hello' > count/hello.sh
+    printf 'files,language,blank,comment,code,"github.com/AlDanial/cloc v %s"\n1,C,1,1,4\n1,Bourne Shell,1,1,2\n2,SUM,2,2,6\n' \
+      "$VERSION" > count.expected
+    cloc --quiet --csv --hide-rate count > count.csv
+    # --processes splits the files between worker processes, which needs
+    # Parallel::ForkManager.
+    cloc --quiet --csv --hide-rate --processes=2 count > count-2.csv
+    for f in count.csv count-2.csv; do
+      if ! cmp -s count.expected "$f"; then
+        echo "$f:" >&2; cat "$f" >&2; echo "expected:" >&2; cat count.expected >&2; exit 1
+      fi
+    done
+  - |
+    mkdir -p diff/old diff/new
+    printf '%s\n' 'a = 1' 'b = 2' 'c = 3' > diff/old/a.py
+    printf '%s\n' 'g = 7' > diff/old/gone.py
+    printf '%s\n' 'a = 1' 'b = 20' 'c = 3' 'd = 4' > diff/new/a.py
+    printf '%s\n' 'e = 5' 'f = 6' > diff/new/b.py
+    cloc --diff --json --hide-rate diff/old diff/new > diff.json
+    # nFiles, blank, comment and code lines in each category: a.py has one
+    # line changed and one added, b.py is new and gone.py was removed.
+    perl -MJSON::PP -e '
+      my $r = JSON::PP->new->decode(do { local $/; <STDIN> });
+      $r->{header}{cloc_version} eq $ENV{VERSION} or die "cloc_version is $r->{header}{cloc_version}\n";
+      for my $s (qw(added same modified removed)) {
+        my $c = $r->{$s}{Python} or die "no Python counts under $s\n";
+        print join(" ", $s, map { $c->{$_} } qw(nFiles blank comment code)), "\n";
+      }
+    ' < diff.json > diff.txt || { cat diff.json >&2; exit 1; }
+    printf '%s\n' 'added 1 0 0 3' 'same 0 0 0 2' 'modified 1 0 0 1' 'removed 1 0 0 1' > diff.expected
+    if ! cmp -s diff.expected diff.txt; then
+      echo "got:" >&2; cat diff.txt >&2; echo "expected:" >&2; cat diff.expected >&2; exit 1
+    fi
+  - |
+    git init -q -b main repo || { echo "git init exited with $?" >&2; exit 1; }
+    cd repo || exit 1
+    printf '%s\n' 'import sys' '' 'print(sys.argv)' > tracked.py
+    printf '%s\n' 'int main(void) { return 0; }' > untracked.c
+    git add tracked.py || { echo "git add exited with $?" >&2; exit 1; }
+    git -c user.name=t -c user.email=t@example.invalid commit -q -m init ||
+      { echo "git commit exited with $?" >&2; exit 1; }
+    printf 'files,language,blank,comment,code,"github.com/AlDanial/cloc v %s"\n1,Python,1,0,2\n1,SUM,1,0,2\n' \
+      "$VERSION" > ../git.expected
+    # --vcs=git counts the files git ls-files lists, --git HEAD a git archive
+    # of the commit. Neither sees untracked.c.
+    cloc --quiet --csv --hide-rate --vcs=git > ../vcs.csv
+    cloc --quiet --csv --hide-rate --git HEAD > ../head.csv
+    for f in vcs.csv head.csv; do
+      if ! cmp -s ../git.expected "../$f"; then
+        echo "$f:" >&2; cat "../$f" >&2; echo "expected:" >&2; cat ../git.expected >&2; exit 1
+      fi
+    done
+  - |
+    mkdir -p archives/pkg
+    cd archives || exit 1
+    printf '%s\n' '# Helpers for the archive tests.' '' 'def double(x):' '    return 2 * x' > pkg/lib.py
+    tar -czf pkg.tar.gz pkg
+    tar -cjf pkg.tar.bz2 pkg
+    # The same file packed with xz and zip, which busybox cannot create.
+    printf '%s\n' '/Td6WFoAAAFpIt42AgAhAQwAAACPmEGc4Cf/AKNdADgayRWcc5xWA5uUeCQzBeidT3MnHYsbujwnzN11aU7iqtrP5UrnO+GIahc6N02xs32JMxcXewX5dCAMlb4cwGu9g67rvYEXJFkbLVISSnttkqEf348WkRzMkBZYY806UGqdDPg+OOUcBcEsrPWAl/SUbPlKyWlDLKWhLoAB1GOmTZcbIQ0JOxtyyne2hiie2CMj7fd2nEM5U1IdlKwKK6rPiboAAJb0L94AAbsBgFAAAFCG3Q8+MA2LAgAAAAABWVo=' \
+      | base64 -d > pkg.tar.xz
+    printf '%s\n' 'UEsDBBQAAAAIAAAAIVz1GrCtQgAAAEIAAAAKAAAAcGtnL2xpYi5weVNW8EjNKUgtKlZIyy9SKMlIVUgsSs7ILEtVKEktLinW4+JKSU1TSMkvTcpJ1ajQtOJSAIKi1JLSojwFIwUthQouAFBLAQIUAxQAAAAIAAAAIVz1GrCtQgAAAEIAAAAKAAAAAAAAAAAAAACkgQAAAABwa2cvbGliLnB5UEsFBgAAAAABAAEAOAAAAGoAAAAAAA==' \
+      | base64 -d > pkg.zip
+    printf 'files,language,blank,comment,code,"github.com/AlDanial/cloc v %s"\n1,Python,1,1,2\n1,SUM,1,1,2\n' \
+      "$VERSION" > expected.csv
+    for a in pkg pkg.tar.gz pkg.tar.bz2 pkg.tar.xz pkg.zip; do
+      cloc --quiet --csv --hide-rate "$a" > "$a.csv"
+      if ! cmp -s expected.csv "$a.csv"; then
+        echo "cloc $a:" >&2; cat "$a.csv" >&2; echo "expected:" >&2; cat expected.csv >&2; exit 1
+      fi
+    done
+    unzip -v > unzip.txt || echo "unzip -v exited with $?" >&2
+    grep -q '^UnZip 6\.' unzip.txt || { echo "unzip is not Info-ZIP UnZip 6:" >&2; head -n 3 unzip.txt >&2; exit 1; }
+  - |
+    # GHSA-42gx-vcf6-ggq6: cloc 2.10 and earlier put the names of archives
+    # found inside an archive into a shell command line. A shell would run
+    # "touch pwned" for the nested archive below. --sdir keeps the
+    # directories cloc extracts into, so a file created there would remain.
+    mkdir -p ghsa/inner
+    cd ghsa || exit 1
+    printf '%s\n' '# Packed twice.' 'print("nested")' > inner/nested.py
+    nested="x';touch pwned;#.tar.gz"
+    tar -czf "$nested" -C inner nested.py
+    tar -cf outer.tar "$nested"
+    rm "$nested"
+    cloc --quiet --csv --hide-rate --sdir="$PWD/scratch" outer.tar > ghsa.csv
+    printf 'files,language,blank,comment,code,"github.com/AlDanial/cloc v %s"\n1,Python,0,1,1\n1,SUM,0,1,1\n' \
+      "$VERSION" > ghsa.expected
+    if ! cmp -s ghsa.expected ghsa.csv; then
+      echo "got:" >&2; cat ghsa.csv >&2; echo "expected:" >&2; cat ghsa.expected >&2; exit 1
+    fi
+    find . -name pwned > pwned.txt
+    if [ -s pwned.txt ]; then
+      echo "the nested archive's name was run as a command:" >&2; cat pwned.txt >&2; exit 1
+    fi
+examples:
+  - title: Count the lines of code in the current directory
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/cloc .
+  - title: Count only the files git tracks, one line per file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/cloc --vcs=git --by-file
+  - title: Show how many lines were added, removed and changed between two release tarballs
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/cloc --diff project-1.0.tar.gz project-1.1.tar.gz
+  - title: Write the counts per file and language as JSON
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/cloc --by-file-by-lang --json --out=cloc.json .
